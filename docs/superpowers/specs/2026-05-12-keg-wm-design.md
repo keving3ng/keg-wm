@@ -1,7 +1,7 @@
 # keg-wm Design Spec
 
 **Date:** 2026-05-12
-**Status:** Approved (rev 2 — post-review fixes)
+**Status:** Approved (rev 3 — post-review freeze)
 
 ## Overview
 
@@ -9,96 +9,125 @@ keg-wm is a cross-platform window layout manager built with Tauri (Rust + Svelte
 
 ## Platform Support Matrix
 
-| Platform | Window snapping | Focus | Tracking | Status |
+| Platform | Window snapping | Focus | Window tracking | Status |
 |---|---|---|---|---|
-| Linux / X11 | ✅ x11rb `ConfigureWindow` | ✅ `_NET_ACTIVE_WINDOW` | ✅ PID + `_NET_WM_PID` + title | First-class |
-| Linux / Wayland (native) | ❌ XDG portal has no move/resize API | ⚠️ best-effort | ⚠️ PID only | Degraded — launcher-only; recommend XWayland |
-| Linux / Wayland + XWayland | ✅ via XWayland bridge | ✅ | ✅ | Supported (target apps must run under XWayland) |
-| macOS | ✅ AXUIElement (requires accessibility permission) | ✅ | ⚠️ PID + title | Deferred to v2 |
-| Windows | ✅ `SetWindowPos` via windows-rs | ✅ | ✅ PID + HWND | Deferred to v2 |
+| Linux / X11 | ✅ x11rb `ConfigureWindow` | ✅ `_NET_ACTIVE_WINDOW` | ✅ startup_id + PID + WM_CLASS + title | **v1 first-class** |
+| Linux / Wayland (no XWayland) | ❌ no portal move/resize API | ⚠️ best-effort | PID-only (no WM_CLASS scan) | **v1 degraded** |
+| Linux / Wayland + XWayland | ✅ via XWayland bridge | ✅ | ✅ same as X11 | v1 supported (opt-in) |
+| macOS | ✅ AXUIElement | ✅ | ⚠️ PID + title | v2 (deferred) |
+| Windows | ✅ `SetWindowPos` | ✅ | ✅ PID + HWND | v2 (deferred) |
 
-**v1 target: Linux/X11 (first-class) + Linux/Wayland-degraded.** macOS and Windows are architecture-ready (trait impl) but not shipped in v1.
-
-**Wayland degraded mode:** On pure Wayland without XWayland, snapping is disabled. keg-wm still launches apps and tracks them as a launcher. A persistent banner warns: "Wayland detected — window snapping requires XWayland. Apps will launch but won't be positioned."
+**Wayland degraded mode:** Pure Wayland (no XWayland) — keg-wm launches apps and tracks liveness by PID only. No window scan, no WM_CLASS introspection (Wayland compositor does not expose this). Snapping and focus disabled. A persistent banner states: "Wayland detected — window snapping requires XWayland. Apps launch but won't be positioned." Slots in this mode show "active (unpositioned)" when PID is alive.
 
 ## App Model
 
-**Launcher panel (Model C).** keg-wm opens apps and immediately snaps them to screen positions. It does not embed terminals or control windows it didn't launch (no arbitrary window adoption). All slots are pre-configured with a default action; clicking a slot runs that action and positions the resulting window.
+**Launcher panel (Model C).** keg-wm opens apps and snaps them to screen positions. It does not embed terminals or control arbitrary windows it did not launch. All slots have a configured default action; clicking a slot runs it and positions the result.
 
 ## UI: Collapsible Sidebar
 
-keg-wm is a persistent, collapsible sidebar pinned to the left edge of the primary monitor. It is always-on-top (Z-order above managed app windows). Managed app windows sit below it — slots that overlap the sidebar area are offset by sidebar width automatically.
+keg-wm is a persistent sidebar pinned to the left edge of the primary monitor.
 
 **Expanded state:**
-- Narrow sidebar (~180px) always visible
-- Header row: "KEG-WM" label + collapse button (‹)
-- Layout badge below header: current layout name + "⊞ layouts" button
-- Slot list (scrollable): one SlotCard per slot
+- Width ~180px (configurable); changing width debounces 200ms then triggers `apply_layout`
+- Header: "KEG-WM" label + collapse button (‹)
+- Layout badge: current layout name + "⊞ layouts" button
+- Slot list (scrollable)
 - Footer: "⚙ settings" + "+ add slot"
 
 **Collapsed state:**
-- Narrow icon rail (~32px)
+- Icon rail ~32px wide
 - Expand button (›) at top
-- Colored squares for each slot (slot color, click to focus app)
+- Colored squares per slot; click to focus app
 
-**Sidebar width** is configurable in settings. Changing it triggers immediate `apply_layout` — all live windows recompute their rects and reposition.
+**Z-order and fullscreen policy:**
 
-**Z-order:** keg-wm sidebar window uses `_NET_WM_STATE_ABOVE` (X11) / `NSWindowLevel.floating` (macOS) / `HWND_TOPMOST` (Win32). Managed windows are never raised above it.
+keg-wm requests always-on-top via `_NET_WM_STATE_ABOVE` (X11), `NSWindowLevel.floating` (macOS), `HWND_TOPMOST` (Win32). This does not beat `_NET_WM_STATE_FULLSCREEN` — fullscreen apps render above the sidebar. keg-wm accepts this; it is not possible to reliably overlay a fullscreen app without clearing its fullscreen state.
+
+**Policy:** keg-wm does not clear fullscreen state on any window. If a managed slot app goes fullscreen, the sidebar is hidden behind it. A global hotkey (`Super+\``, configurable) toggles sidebar visibility to let the user escape. This is the simplest policy consistent with not policing window state.
 
 ## Slot Card
 
-Each slot has two distinct hit zones — no interaction collision:
+Two distinct hit zones — no collision:
 
 ```
 ┌─────────────────────┐
-│ [RENAME ZONE] WORK ✎│  ← colored header bar; entire header = rename zone (contenteditable on click);
-├─────────────────────┤    pencil icon = settings popover (stops rename propagation)
+│ [RENAME ZONE]  WORK ✎│  ← entire colored header = rename zone (contenteditable on click)
+├─────────────────────┤    pencil icon (✎) = settings popover; stopPropagation — does NOT trigger rename
 │                     │
-│   vim server.js     │  ← [LAUNCH ZONE] main body; click = default action (launch or focus)
+│   vim server.js     │  ← [LAUNCH ZONE] body; click = default action
 │   PID 12304         │
 │                     │
-│         ▾           │  ← centered dropdown trigger at bottom edge (stops launch propagation)
+│         ▾           │  ← dropdown trigger; stopPropagation — does NOT trigger launch
 └─────────────────────┘
 ```
 
-- Clicking the **header bar** → activates contenteditable rename. Commit on Enter or blur.
-- Clicking the **pencil icon** → opens settings popover. Does NOT trigger rename.
-- Clicking the **body** → default action. Does NOT trigger rename.
-- Clicking the **`▾`** → opens app picker. Does NOT trigger launch.
-- **Right-clicking anywhere on slot** → color picker (8 presets).
+- **Click header** → contenteditable rename. Commit on Enter or blur.
+- **Click pencil (✎)** → slot settings popover. Stops rename propagation.
+- **Click body** → default action (launch if empty, focus if active). Stops rename propagation.
+- **Click `▾`** → app picker dropdown. Stops launch propagation.
+- **Right-click anywhere on slot** → color picker (8 presets).
 
-**Slot states:**
-- **Empty:** shows `+` and "click to open terminal", dashed border
-- **Active:** shows app name + PID
-- **Crashed:** shows "⚠ crashed", click to relaunch
-- **Focus-denied:** slot border pulses orange for 1s, tooltip "Window did not accept focus"
+### Slot States and Composition
 
-**`▾` dropdown options** (configurable in settings):
-- Terminal (default)
+Persistent states (mutually exclusive, in priority order):
+
+| Priority | State | Display |
+|---|---|---|
+| 1 (highest) | crashed | "⚠ crashed" — red border, click to relaunch |
+| 2 | empty | `+` icon, dashed border, "click to open terminal" |
+| 3 | active | app name + PID |
+| 4 (Wayland only) | active (unpositioned) | app name + PID + "unpositioned" badge |
+
+Transient overlay (does not change persistent state, clears after 1s):
+
+| Trigger | Overlay |
+|---|---|
+| Focus request denied by WM | Slot border pulses orange, tooltip "Window did not accept focus" |
+
+### Preset Colors
+
+8 preset swatches; header text (slot name) auto-selects black or white for WCAG AA contrast:
+
+| Name | Hex | Text color |
+|---|---|---|
+| Red | `#e94560` | white |
+| Teal | `#4ecdc4` | black |
+| Amber | `#f7b731` | black |
+| Purple | `#a29bfe` | black |
+| Blue | `#74b9ff` | black |
+| Green | `#55efc4` | black |
+| Pink | `#fd79a8` | black |
+| Grey | `#636e72` | white |
+
+### `▾` Dropdown Options
+
+Configurable in `config.json → app_menu`. Default:
+- Terminal
 - Browser
 - File Manager
 - Git Diff Visualizer
 - Custom command…
-- _(user-defined entries from `config.json`)_
 
-**Slot settings popover** (pencil icon, compact, dismisses on outside click):
+### Slot Settings Popover
+
+Compact popover (pencil icon), dismisses on outside click:
 - Name field
 - Color swatches (8 presets)
 - Default action selector
 - Custom command field
-- Save / close buttons
+- Save / close
 
 ## Layout System
 
 ### Layout Picker
 
-Opened via "⊞ layouts" button. Slides out as a panel overlapping the main screen area (not a separate window). Tabs across top: **1 | 2 | 3 | 4 | 5 | 6 | 7+**. Selecting a tab shows all built-in layouts for that window count as visual thumbnails (16:10 aspect ratio miniatures). Active layout highlighted. Click any thumbnail to apply instantly — all live windows rearrange.
+Opened via "⊞ layouts". Slides out as a panel overlapping the main area (not a new window). Tabs: **1 | 2 | 3 | 4 | 5 | 6 | 7+**. Each tab shows all layouts for that count as 16:10 thumbnails. Active layout highlighted. Click to apply instantly.
 
-Footer: "+ custom layout" to define a new arrangement.
+Footer: "+ custom layout".
 
 ### Layout Definition
 
-Layouts store fractional slot positions (0.0–1.0), resolved to pixel rects at runtime. The available rect is `(screen_width - sidebar_width) × screen_height`, offset by `sidebar_width` on X. Resolution-independent.
+Fractional positions (0.0–1.0), resolved to pixels at runtime. Available rect = `(screen_width - sidebar_width) × screen_height`, X-offset by `sidebar_width`.
 
 ```json
 {
@@ -114,7 +143,7 @@ Layouts store fractional slot positions (0.0–1.0), resolved to pixel rects at 
 }
 ```
 
-### Built-in Layouts (per count)
+### Built-in Layouts
 
 - **1:** fullscreen
 - **2:** side-by-side, stacked, 70/30 split, 30/70 split
@@ -126,30 +155,44 @@ Layouts store fractional slot positions (0.0–1.0), resolved to pixel rects at 
 
 ## Multi-Monitor
 
-**v1: primary monitor only.** All slots and the sidebar target `screen 0` (the monitor marked primary by the OS/WM). Layout rects are computed against primary monitor dimensions only.
+**v1: primary monitor only.** All slots target `screens().primary()`. LayoutEngine calls `WindowManager::screens()` to get the primary rect; it does not call a separate `screen_rect()`.
 
-**Monitor hotplug:** When screens change (connect/disconnect/resize), `WindowManager::on_screen_change()` fires. keg-wm recomputes primary monitor dimensions and calls `apply_layout` with the current layout. Windows on disconnected monitors that were keg-wm slots are repositioned to primary.
+**Launch-to-primary:** On fresh app launch, keg-wm immediately calls `move_resize` after the window is found to snap it onto the primary monitor. Apps that open on a secondary monitor by default are corrected at snap time, not at hotplug time.
 
-**v2 (future):** Per-monitor layout support — each monitor gets its own sidebar + layout. Not in scope for v1.
+**Monitor hotplug:** `on_screen_change(Vec<Screen>)` fires when displays connect/disconnect/resize. LayoutEngine selects the new primary, recomputes rects, calls `apply_layout`. Managed windows on a disconnected display are repositioned to primary.
+
+**v2 (future):** per-monitor layouts.
 
 ## Session Persistence
 
-Full persistence across restarts. On close, saves complete state to `~/.config/keg-wm/session.json`. On startup, restores everything.
+Full persistence. On close, saves to `~/.config/keg-wm/session.json`. On startup, restores.
 
-### Window Tracking
+### Window Tracking Strategy
 
-`window_id` alone is not stable across app restarts (X11 reuses IDs). keg-wm tracks windows with a composite key:
+Two distinct flows — fresh launch vs. restore:
 
-| Field | Purpose |
-|---|---|
-| `pid` | Primary identifier — checked first |
-| `wm_class` | X11 `WM_CLASS` hint — used to filter candidates |
-| `title_hint` | Last known window title — tiebreak when multiple windows share a PID |
-| `startup_id` | X11 startup notification ID (set before `exec`) — most reliable for fresh launches |
+**Fresh launch (no prior window_id):**
+1. Set `DESKTOP_STARTUP_ID=keg-wm-<slot-id>-<timestamp>` in child env before `exec`
+2. Poll X11 every 100ms for up to 3s:
+   - **Pass 1:** find window with `_NET_STARTUP_ID` == our startup_id (most reliable)
+   - **Pass 2 (fallback):** find window with `WM_CLASS` == expected class, created after spawn timestamp
+   - **Pass 3 (last resort):** find any window with `WM_CLASS` == expected class
+3. On match: record `(pid, wm_class, window_id, title_hint)` → save session
+4. On 3s timeout: slot shows "⚠ window not found"; stays empty; user can retry
 
-On restore: PID alive → scan X11 window tree for windows matching `pid` + `wm_class` → pick best title match → reposition. If no match found → slot shows empty.
+Note: startup_id works for GTK, Qt, and most X11-aware apps. Electron apps may not set `_NET_STARTUP_ID` — fall through to pass 2 immediately.
 
-**Slot state saved per slot:**
+**Restore (PID saved from prior session):**
+1. Check `is_alive(pid)` — if dead, slot is empty
+2. Scan X11 window tree for windows matching `pid` + `wm_class`
+3. If multiple matches, prefer best `title_hint` substring match
+4. If exactly one match, use it regardless of title
+5. On no match: slot is empty
+
+**Wayland mode tracking:** PID-only. No window scan (WM_CLASS not accessible). `is_alive(pid)` is the only check. Slots show "active (unpositioned)" when alive.
+
+### Slot State in `session.json`
+
 ```json
 {
   "id": "slot-1",
@@ -164,13 +207,6 @@ On restore: PID alive → scan X11 window tree for windows matching `pid` + `wm_
 }
 ```
 
-**Restore logic:**
-1. Load `session.json`
-2. For each slot with a saved PID: call `is_alive(pid)`
-3. If alive: scan window tree for `(pid, wm_class)` match, pick best by `title_hint` → reposition to slot rect
-4. If dead or not found: slot shows empty, logs "lost: WORK (PID 12304)"
-5. User manually relaunches dead slots
-
 ## Architecture
 
 ### Layers
@@ -182,30 +218,30 @@ Frontend (Svelte + TypeScript — Tauri WebView)
         ↕  Tauri IPC (commands + events)
 
 Backend (Rust)
-  LayoutEngine   — computes pixel rects from fractional layout + screen size
+  LayoutEngine   — computes pixel rects; calls wm.screens() to get primary
   SessionStore   — reads/writes ~/.config/keg-wm/ JSON files
-  AppLauncher    — spawns processes, sets startup_id env var, tracks PIDs
+  AppLauncher    — spawns processes, sets DESKTOP_STARTUP_ID, polls for window
   WindowManager  — trait with platform impls
-  ConfigManager  — global settings (terminal emulator, app list, sidebar width)
+  ConfigManager  — global settings
 
-        ↕  platform-specific impls
+        ↕  platform impls
 
 Platform Adapters (Rust)
-  X11Adapter     — x11rb (first-class; v1)
-  WaylandAdapter — launcher-only degraded mode (v1); XWayland bridge optional
-  MacOSAdapter   — AXUIElement via accessibility API (v2)
-  Win32Adapter   — windows-rs SetWindowPos/MoveWindow (v2)
+  X11Adapter     — x11rb (v1 first-class)
+  WaylandAdapter — PID-only degraded mode (v1)
+  MacOSAdapter   — AXUIElement (v2)
+  Win32Adapter   — windows-rs (v2)
 ```
 
 ### Key IPC Commands
 
 | Command | Description |
 |---|---|
-| `launch_slot(id)` | Spawn app for slot, snap window to rect |
+| `launch_slot(id)` | Spawn app, poll for window, snap to rect |
 | `focus_slot(id)` | Bring slot's window to front |
 | `apply_layout(layout_id)` | Recompute all rects, move all live windows |
 | `update_slot(id, patch)` | Update name/color/action, save session |
-| `kill_slot(id)` | Kill process, clear slot state |
+| `kill_slot(id)` | SIGTERM → 2s wait → SIGKILL; clear slot state on confirmed dead |
 | `get_session()` | Return full session state to frontend |
 | `get_layouts()` | Return all layouts grouped by window count |
 | `save_custom_layout(def)` | Persist user-defined layout |
@@ -218,24 +254,27 @@ trait WindowManager {
     fn focus(&self, window_id: WindowId) -> Result<FocusResult>;
     fn find_window(&self, pid: u32, wm_class: &str, title_hint: &str) -> Option<WindowId>;
     fn is_alive(&self, pid: u32) -> bool;
-    fn screen_rect(&self) -> PixelRect;
-    fn on_screen_change(&self, handler: Box<dyn Fn(Vec<Screen>) + Send>);
+    fn screens(&self) -> Vec<Screen>;                                       // LayoutEngine picks primary
+    fn on_screen_change(&self, handler: Box<dyn Fn(Vec<Screen>) + Send>);  // symmetrical with screens()
 }
 
 enum FocusResult { Ok, Denied }
+
+struct Screen {
+    id: u32,
+    rect: PixelRect,
+    is_primary: bool,
+}
 ```
 
-`focus()` returns `Denied` when the WM rejects the request (e.g. focus-stealing prevention). Frontend responds by pulsing the slot border orange.
+`focus()` returns `Denied` when WM rejects (focus-stealing prevention). Frontend responds with orange pulse on slot border (1s transient overlay).
 
-### macOS Accessibility Permission Flow
+### macOS Accessibility Permission Flow (v2)
 
-On macOS, `AXUIElement` requires the Accessibility permission. On first launch (or after permission is revoked):
-
-1. keg-wm detects permission missing via `AXIsProcessTrusted()`
-2. Shows modal: "keg-wm needs Accessibility permission to move windows. Open System Settings → Privacy & Security → Accessibility and enable keg-wm."
-3. Button: "Open System Settings" → calls `open x-apple.systempreferences:...`
-4. Polls `AXIsProcessTrusted()` every 2s; auto-dismisses modal when granted
-5. Until granted: runs in launcher-only degraded mode (same as Wayland)
+1. On launch, call `AXIsProcessTrusted()`
+2. If false: show modal — "keg-wm needs Accessibility permission to move windows. Open System Settings → Privacy & Security → Accessibility and enable keg-wm." + "Open System Settings" button
+3. Poll `AXIsProcessTrusted()` every 2s; auto-dismiss when granted
+4. Until granted: Wayland-equivalent degraded mode (launcher-only)
 
 ## Config Files
 
@@ -254,6 +293,7 @@ On macOS, `AXUIElement` requires the Accessibility permission. On first launch (
   "terminal_emulator": "kitty",
   "browser": "firefox",
   "sidebar_width": 180,
+  "sidebar_hotkey": "Super+`",
   "default_layout": "2x2-grid",
   "app_menu": [
     { "label": "Terminal", "command": "kitty" },
@@ -268,17 +308,20 @@ On macOS, `AXUIElement` requires the Accessibility permission. On first launch (
 
 | Scenario | Behavior |
 |---|---|
-| App crashes | Slot shows "⚠ crashed"; click to relaunch |
-| PID dead on restore | Slot shows empty; logs lost window info |
-| Window not found by composite key | Slot shows empty; user relaunches |
+| App crashes | Slot → "⚠ crashed"; click to relaunch |
+| PID dead on restore | Slot → empty; log "lost: WORK (PID 12304)" |
+| Window not found after 3s poll | Slot → "⚠ window not found"; stays empty; user retries |
 | Window moved externally | No enforcement; resnap on next layout apply |
-| Focus request denied by WM | Slot border pulses orange 1s; tooltip "Window did not accept focus" |
-| Wayland (no XWayland) | Persistent banner; launcher-only mode; snapping disabled |
-| Monitor hotplug | Recompute primary rect; reapply current layout |
-| Sidebar width changed | Trigger `apply_layout`; all windows reposition |
-| Command not found | Slot shows "⚠ command not found: `<cmd>`" with edit button |
-| Platform adapter error | Log error; slot remains functional as launcher without snapping |
-| macOS: no accessibility permission | Modal with instructions; degraded launcher-only mode until granted |
+| Focus denied by WM | Orange pulse on slot (1s transient); tooltip "Window did not accept focus" |
+| Slot is crashed AND receives focus-deny | Show "⚠ crashed" (crashed takes priority; focus-deny is transient only on active slots) |
+| Wayland (no XWayland) | Persistent banner; launcher-only; "active (unpositioned)" state |
+| Monitor hotplug | Recompute primary; reapply current layout |
+| Sidebar width changed | 200ms debounce; then `apply_layout` reflow |
+| App goes fullscreen | Sidebar hidden behind it; `Super+\`` toggles sidebar visibility |
+| Command not found | Slot → "⚠ command not found: `<cmd>`" with edit button |
+| `kill_slot` | SIGTERM → wait 2s → SIGKILL; slot cleared when process confirmed dead |
+| Platform adapter error | Log error; slot functional as launcher; snapping disabled with badge |
+| macOS: no accessibility permission | Modal with instructions; degraded launcher-only until granted |
 
 ## Tech Stack
 
@@ -288,7 +331,7 @@ On macOS, `AXUIElement` requires the Accessibility permission. On first launch (
 | Frontend | Svelte 5 + TypeScript |
 | Backend | Rust (stable) |
 | Linux/X11 | x11rb |
-| Linux/Wayland | launcher-only (zbus for detection) |
+| Linux/Wayland | PID-only degraded (zbus for detection) |
 | macOS (v2) | AXUIElement / accessibility-rs |
 | Windows (v2) | windows-rs |
 | Persistence | JSON (serde_json) |
