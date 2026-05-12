@@ -71,12 +71,12 @@ Two distinct hit zones — no collision:
 
 Persistent states (mutually exclusive, in priority order):
 
-| Priority | State | Display |
-|---|---|---|
-| 1 (highest) | crashed | "⚠ crashed" — red border, click to relaunch |
-| 2 | empty | `+` icon, dashed border, "click to open terminal" |
-| 3 | active | app name + PID |
-| 4 (Wayland only) | active (unpositioned) | app name + PID + "unpositioned" badge |
+| Priority | State | Display | Exit condition |
+|---|---|---|---|
+| 1 (highest) | crashed | "⚠ crashed" — red border, click to relaunch | Successful relaunch (window found + snapped) → active; failed relaunch → stays crashed |
+| 2 | empty | `+` icon, dashed border, "click to open terminal" | Launch initiated → polling; window found → active |
+| 3 | active | app name + PID | Process dies → crashed; user kills → empty |
+| 4 (Wayland only) | active (unpositioned) | app name + PID + "unpositioned" badge | Process dies → crashed |
 
 Transient overlay (does not change persistent state, clears after 1s):
 
@@ -155,7 +155,7 @@ Fractional positions (0.0–1.0), resolved to pixels at runtime. Available rect 
 
 ## Multi-Monitor
 
-**v1: primary monitor only.** All slots target `screens().primary()`. LayoutEngine calls `WindowManager::screens()` to get the primary rect; it does not call a separate `screen_rect()`.
+**v1: primary monitor only.** All slots target the primary monitor. LayoutEngine calls `WindowManager::screens()`, picks the screen with `is_primary: true`. If none is marked primary, falls back to `screens()[0]`.
 
 **Launch-to-primary:** On fresh app launch, keg-wm immediately calls `move_resize` after the window is found to snap it onto the primary monitor. Apps that open on a secondary monitor by default are corrected at snap time, not at hotplug time.
 
@@ -173,21 +173,22 @@ Two distinct flows — fresh launch vs. restore:
 
 **Fresh launch (no prior window_id):**
 1. Set `DESKTOP_STARTUP_ID=keg-wm-<slot-id>-<timestamp>` in child env before `exec`
-2. Poll X11 every 100ms for up to 3s:
+2. Poll X11 every 200ms for up to 10s:
    - **Pass 1:** find window with `_NET_STARTUP_ID` == our startup_id (most reliable)
    - **Pass 2 (fallback):** find window with `WM_CLASS` == expected class, created after spawn timestamp
    - **Pass 3 (last resort):** find any window with `WM_CLASS` == expected class
 3. On match: record `(pid, wm_class, window_id, title_hint)` → save session
-4. On 3s timeout: slot shows "⚠ window not found"; stays empty; user can retry
+4. On 10s timeout: slot shows "⚠ window not found"; stays empty; user can retry
 
-Note: startup_id works for GTK, Qt, and most X11-aware apps. Electron apps may not set `_NET_STARTUP_ID` — fall through to pass 2 immediately.
+Note: startup_id works for GTK, Qt, and most X11-aware apps. Electron apps may not set `_NET_STARTUP_ID` — fall through to pass 2 immediately. 10s covers slow Electron/browser cold starts.
 
 **Restore (PID saved from prior session):**
 1. Check `is_alive(pid)` — if dead, slot is empty
-2. Scan X11 window tree for windows matching `pid` + `wm_class`
-3. If multiple matches, prefer best `title_hint` substring match
-4. If exactly one match, use it regardless of title
-5. On no match: slot is empty
+2. **PID reuse guard (cross-reboot):** read `/proc/<pid>/comm` (Linux) or platform equivalent. If the process name does not match the base name of `wm_class`, the PID has been reused by a different process — treat as dead, slot is empty.
+3. Scan X11 window tree for windows matching `pid` + `wm_class` (equality assertion — skip windows with non-matching WM_CLASS even if PID matches)
+4. If multiple matches, prefer best `title_hint` substring match
+5. If exactly one match, use it (WM_CLASS equality already confirmed in step 3)
+6. On no match: slot is empty
 
 **Wayland mode tracking:** PID-only. No window scan (WM_CLASS not accessible). `is_alive(pid)` is the only check. Slots show "active (unpositioned)" when alive.
 
@@ -293,7 +294,7 @@ struct Screen {
   "terminal_emulator": "kitty",
   "browser": "firefox",
   "sidebar_width": 180,
-  "sidebar_hotkey": "Super+`",
+  "sidebar_hotkey": "Super+`",    // keg-wm tries to register on startup; on conflict, shows warning in settings with rebind UI
   "default_layout": "2x2-grid",
   "app_menu": [
     { "label": "Terminal", "command": "kitty" },
@@ -318,6 +319,7 @@ struct Screen {
 | Monitor hotplug | Recompute primary; reapply current layout |
 | Sidebar width changed | 200ms debounce; then `apply_layout` reflow |
 | App goes fullscreen | Sidebar hidden behind it; `Super+\`` toggles sidebar visibility |
+| Hotkey `Super+\`` already claimed by WM | Registration fails silently; settings page shows "Hotkey conflict — rebind in Settings" banner |
 | Command not found | Slot → "⚠ command not found: `<cmd>`" with edit button |
 | `kill_slot` | SIGTERM → wait 2s → SIGKILL; slot cleared when process confirmed dead |
 | Platform adapter error | Log error; slot functional as launcher; snapping disabled with badge |
